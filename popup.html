@@ -26,10 +26,17 @@
           </button>
         </div>
 
-        <label class="toggle" for="snapshot">
-          <input id="snapshot" type="checkbox" checked>
-          Snapshot section
-        </label>
+        <div class="toggles">
+          <label class="toggle" for="snapshot">
+            <input id="snapshot" type="checkbox" checked>
+            Snapshot section
+          </label>
+
+          <label class="toggle" id="attachments-toggle" for="attachments" hidden>
+            <input id="attachments" type="checkbox">
+            Include attachments (ephemeral URLs)
+          </label>
+        </div>
       </div>
 
       <label class="sr-only" for="preview">Scope preview</label>
@@ -44,6 +51,8 @@
 
       <footer>
         <span>&copy; <a href="https://hackerone.com/lauritz" target="_blank" rel="noopener noreferrer">lauritz</a></span>
+        <span aria-hidden="true">&middot;</span>
+        <span id="version"></span>
         <span aria-hidden="true">&middot;</span>
         <a href="https://github.com/lauritzh/bug-bounty-scope-exporter" target="_blank" rel="noopener noreferrer">GitHub</a>
       </footer>
