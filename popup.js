@@ -6,19 +6,25 @@ const elements = {
   platform: document.querySelector("#platform"),
   program: document.querySelector("#program"),
   freshness: document.querySelector("#freshness"),
+  version: document.querySelector("#version"),
   preview: document.querySelector("#preview"),
   snapshot: document.querySelector("#snapshot"),
+  attachments: document.querySelector("#attachments"),
+  attachmentsToggle: document.querySelector("#attachments-toggle"),
   status: document.querySelector("#status"),
   copy: document.querySelector("#copy"),
   save: document.querySelector("#save"),
   formatButtons: Array.from(document.querySelectorAll("[data-format]")),
 };
 
+elements.version.textContent = `v${chrome.runtime.getManifest().version}`;
+
 const state = {
   adapter: null,
   scope: null,
   format: "markdown",
   snapshot: true,
+  attachmentUrls: false,
 };
 
 function setStatus(message, isError = false) {
@@ -50,9 +56,27 @@ function setActionsEnabled(enabled) {
   elements.save.disabled = !enabled;
 }
 
+// Attachment links are temporary presigned URLs, so they are opt-in. The
+// fingerprint never covers them, so dropping them here changes nothing there.
+function withoutAttachmentUrls(scope) {
+  const strip = (list) => Array.isArray(list)
+    ? list.map(({ url, urlExpiresAt, ...attachment }) => attachment)
+    : list;
+  const stripEntries = (entries) => Array.isArray(entries)
+    ? entries.map((entry) => entry.attachments ? { ...entry, attachments: strip(entry.attachments) } : entry)
+    : entries;
+  return {
+    ...scope,
+    attachments: strip(scope.attachments),
+    inScope: stripEntries(scope.inScope),
+    outOfScope: stripEntries(scope.outOfScope),
+  };
+}
+
 function currentText() {
   if (!state.scope || !state.adapter) return "";
-  return exportScope(state.scope, state.format, {
+  const scope = state.attachmentUrls ? state.scope : withoutAttachmentUrls(state.scope);
+  return exportScope(scope, state.format, {
     platformLabel: state.adapter.label,
     snapshot: state.snapshot,
   });
@@ -140,9 +164,13 @@ async function initialize() {
   setStatus("Extracting program scope…");
 
   const extracted = await adapter.extract({ tabId: tab.id, url: tab.url });
-  const capture = await buildCapture(extracted, { sourceUrl: tab.url });
+  const capture = await buildCapture(extracted, {
+    sourceUrl: tab.url,
+    exporterVersion: chrome.runtime.getManifest().version,
+  });
   const scope = attachCapture(extracted, capture);
   state.scope = scope;
+  elements.attachmentsToggle.hidden = scope.platform !== "hackerone";
   elements.program.textContent = scope.program.name || scope.program.handle;
   setFreshness(capture);
   updatePreview();
@@ -157,6 +185,10 @@ for (const button of elements.formatButtons) {
 }
 elements.snapshot.addEventListener("change", () => {
   state.snapshot = elements.snapshot.checked;
+  updatePreview();
+});
+elements.attachments.addEventListener("change", () => {
+  state.attachmentUrls = elements.attachments.checked;
   updatePreview();
 });
 elements.copy.addEventListener("click", copyCurrentExport);

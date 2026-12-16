@@ -16,6 +16,33 @@ function extractHackerOnePage(handle) {
       .join(" ");
   };
 
+  // HackerOne serves attachments through presigned S3 URLs that work without
+  // credentials but stop working after X-Amz-Expires seconds.
+  const normalizeAttachment = (attachment) => {
+    const url = cleanText(attachment?.expiring_url);
+    let urlExpiresAt = "";
+    try {
+      const params = new URL(url).searchParams;
+      const date = params.get("X-Amz-Date");
+      const seconds = Number.parseInt(params.get("X-Amz-Expires"), 10);
+      const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(date || "");
+      if (match && Number.isFinite(seconds)) {
+        const [, y, mo, d, h, mi, sec] = match;
+        urlExpiresAt = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +sec) + seconds * 1000).toISOString();
+      }
+    } catch {
+      // Not a presigned URL; export it without an expiry.
+    }
+    const numericId = Number.parseInt(attachment?._id, 10);
+    return {
+      ...(Number.isFinite(numericId) ? { id: `F${numericId}` } : {}),
+      fileName: cleanText(attachment?.file_name),
+      fileSize: numberOrNull(attachment?.file_size),
+      contentType: cleanText(attachment?.content_type),
+      ...(url ? { url, urlExpiresAt } : {}),
+    };
+  };
+
   const booleanOrNull = (value) => typeof value === "boolean" ? value : null;
   const numberOrNull = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
 
@@ -35,6 +62,10 @@ function extractHackerOnePage(handle) {
           : null,
       maxSeverity: severityLabel(record.cvss_score ?? record.max_severity ?? record.maxSeverity),
       instruction: cleanText(record.instruction),
+      group: cleanText(record.group),
+      attachments: Array.isArray(record.attachments)
+        ? record.attachments.map(normalizeAttachment)
+        : [],
     };
   };
 
@@ -66,16 +97,36 @@ function extractHackerOnePage(handle) {
           type: record.type,
           eligibleForBounty: record.eligibleForBounty,
           maxSeverity: record.maxSeverity,
+          group: record.group,
           instruction: record.instruction,
+          attachments: record.attachments,
         });
       } else {
         outOfScope.push({
           asset: record.asset,
           type: record.type,
           instruction: record.instruction,
+          attachments: record.attachments,
         });
       }
     }
+
+    // The API returns assets in a different order on every request. Sort them
+    // (reward groups in table order, then name) so exports can be diffed.
+    const groupOrder = new Map(
+      unwrapList(team?.bounty_table?.bounty_table_rows)
+        .map((row) => cleanText(row?.name))
+        .filter(Boolean)
+        .map((name, index) => [name, index]),
+    );
+    const groupRank = (entry) => {
+      const first = cleanText(entry.group).split(", ")[0];
+      return groupOrder.has(first) ? groupOrder.get(first) : Number.MAX_SAFE_INTEGER;
+    };
+    const byGroupThenName = (a, b) =>
+      groupRank(a) - groupRank(b) || a.asset.localeCompare(b.asset, "en", { sensitivity: "base" }) || (a.asset < b.asset ? -1 : a.asset > b.asset ? 1 : 0);
+    inScope.sort(byGroupThenName);
+    outOfScope.sort(byGroupThenName);
 
     const externalProgram = team?.external_program || {};
     const declarativePolicy = team?.declarative_policy || {};
@@ -102,11 +153,7 @@ function extractHackerOnePage(handle) {
     }));
 
     const attachments = Array.isArray(team?.attachments)
-      ? team.attachments.map((attachment) => ({
-          fileName: cleanText(attachment?.file_name),
-          fileSize: numberOrNull(attachment?.file_size),
-          contentType: cleanText(attachment?.content_type),
-        }))
+      ? team.attachments.map(normalizeAttachment)
       : [];
 
     return {
@@ -357,9 +404,11 @@ function extractHackerOnePage(handle) {
             disclosure_url
           }
           attachments {
+            _id
             file_name
             file_size
             content_type
+            expiring_url
           }
           declarative_policy {
             has_open_scope
@@ -391,6 +440,7 @@ function extractHackerOnePage(handle) {
             updated_at
             bounty_table_rows(first: 100) {
               nodes {
+                _id
                 low
                 medium
                 high
@@ -419,6 +469,13 @@ function extractHackerOnePage(handle) {
                 eligible_for_bounty
                 instruction
                 cvss_score
+                attachments {
+                  _id
+                  file_name
+                  file_size
+                  content_type
+                  expiring_url
+                }
               }
             }
           }
@@ -438,6 +495,13 @@ function extractHackerOnePage(handle) {
                 eligible_for_bounty
                 instruction
                 cvss_score
+                attachments {
+                  _id
+                  file_name
+                  file_size
+                  content_type
+                  expiring_url
+                }
               }
             }
           }
@@ -518,12 +582,104 @@ function extractHackerOnePage(handle) {
       throw new Error("The program scope is too large to export safely in one operation.");
     }
 
+    // Programs with scope/reward groups (e.g. "Tier 1" vs "Standard") tie each
+    // asset to a named bounty table row. The flat asset list does not say which,
+    // so ask the API for each group's members.
+    const notes = [];
+    const groupRows = [];
+    for (const row of unwrapList(teamDetails?.bounty_table?.bounty_table_rows)) {
+      const name = cleanText(row?.name);
+      const rowId = Number.parseInt(row?._id, 10);
+      if (name && Number.isFinite(rowId) && !groupRows.some((entry) => entry.rowId === rowId)) {
+        groupRows.push({ name, rowId });
+      }
+    }
+    groupRows.splice(50);
+    const groupsByAsset = new Map();
+    let groupsComplete = true;
+
+    for (const { name: groupName, rowId } of groupRows) {
+      let seen = 0;
+      for (let page = 0; page < 20; page += 1) {
+        let groupTotal = null;
+        try {
+          const response = await fetch("/graphql", {
+            method: "POST",
+            credentials: "include",
+            cache: "no-store",
+            headers: {
+              accept: "application/json",
+              "content-type": "application/json",
+              "x-product-area": "other",
+              "x-product-feature": "other",
+              ...(document.querySelector('meta[name="csrf-token"]')?.content
+                ? { "x-csrf-token": document.querySelector('meta[name="csrf-token"]').content }
+                : {}),
+            },
+            body: JSON.stringify({
+              operationName: "ScopeGroupExporter",
+              query: `
+                query ScopeGroupExporter($handle: String!, $size: Int, $from: Int, $rowId: Int) {
+                  team(handle: $handle) {
+                    structured_scopes_search(size: $size, from: $from, bounty_table_row_id: $rowId) {
+                      total_count
+                      nodes {
+                        ... on StructuredScopeDocument { identifier }
+                      }
+                    }
+                  }
+                }
+              `,
+              variables: { handle, size: pageSize, from: seen, rowId },
+            }),
+          });
+          const payload = response.ok ? await response.json() : null;
+          const result = payload?.data?.team?.structured_scopes_search;
+          if (!Array.isArray(result?.nodes) || typeof result.total_count !== "number") {
+            groupsComplete = false;
+            break;
+          }
+          for (const node of result.nodes) {
+            const id = cleanText(node?.identifier);
+            if (!id) continue;
+            const list = groupsByAsset.get(id) || [];
+            if (!list.includes(groupName)) list.push(groupName);
+            groupsByAsset.set(id, list);
+          }
+          seen += result.nodes.length;
+          groupTotal = result.total_count;
+          if (result.nodes.length === 0 || seen >= groupTotal) break;
+        } catch {
+          groupsComplete = false;
+          break;
+        }
+      }
+    }
+
+    if (groupsByAsset.size > 0) {
+      for (const record of records) {
+        const groups = groupsByAsset.get(cleanText(record?.identifier));
+        if (groups) record.group = groups.join(", ");
+      }
+    }
+    if (groupsComplete && groupsByAsset.size > 0) {
+      const ungrouped = records.filter((record) =>
+        record?.eligible_for_submission === true && !record.group).length;
+      if (ungrouped > 0) {
+        notes.push(`${ungrouped} in-scope ${ungrouped === 1 ? "asset belongs" : "assets belong"} to no reward group (empty Group column).`);
+      }
+    }
+    if (!groupsComplete) {
+      notes.push("Scope group membership could not be fully retrieved; the Group column may be incomplete.");
+    }
+
     return buildResult(teamDetails, records, {
       source: {
         method: "first-party-api",
         description: "HackerOne GraphQL API",
         endpoint: `${location.origin}/graphql`,
       },
+      notes,
     });
   };
 
